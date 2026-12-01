@@ -1,0 +1,488 @@
+############################################################
+## FA analysis pipeline (asinh-based, NO log2FC)
+## - Median normalization with 8 references
+## - asinh transform
+## - Δasinh (L − D) effect size
+## - FA genes + Top-10 increased genes
+## - PL, FN, FN+PL heatmaps
+## - Significance overlays (Welch t-test, BH-FDR)
+## - PNG + 600-dpi PDF outputs
+############################################################
+
+options(stringsAsFactors = FALSE)
+
+############################
+## Packages
+############################
+pkgs <- c("readxl", "ggplot2", "reshape2", "scales", "viridis")
+missing <- pkgs[!vapply(pkgs, requireNamespace, logical(1), quietly = TRUE)]
+if (length(missing)) stop("Install missing packages: ", paste(missing, collapse = ", "))
+lapply(pkgs, library, character.only = TRUE)
+
+############################
+## Helpers
+############################
+
+# Save 600 dpi PDF (vector-safe)
+save_pdf_600 <- function(plot, file, width, height) {
+  ggsave(
+    filename = file,
+    plot = plot,
+    device = cairo_pdf,
+    width = width,
+    height = height,
+    units = "in",
+    dpi = 600,
+    fallback_resolution = 600,
+    limitsize = FALSE   # ✅ allow >50 inches
+  )
+  cat("Saved 600-dpi PDF:", file, "\n")
+}
+
+# Welch t-test on asinh values (Light vs Dark)
+compute_ld_stats <- function(expr, L_cols, D_cols) {
+  pval <- apply(expr, 1, function(x) {
+    L <- x[L_cols]; D <- x[D_cols]
+    L <- L[is.finite(L)]; D <- D[is.finite(D)]
+    if (length(L) >= 2 && length(D) >= 2) t.test(L, D)$p.value else NA_real_
+  })
+  data.frame(
+    pval = pval,
+    fdr  = p.adjust(pval, method = "BH")
+  )
+}
+
+# FDR → stars
+fdr_to_star <- function(p) {
+  ifelse(is.na(p), "",
+         ifelse(p < 0.001, "***",
+                ifelse(p < 0.01,  "**",
+                       ifelse(p < 0.05,  "*", ""))))
+}
+
+# Safe z-scaling (visual only)
+scale_safe <- function(x) {
+  if (sd(x, na.rm = TRUE) == 0) return(rep(0, length(x)))
+  as.numeric(scale(x))
+}
+
+############################
+## Parameters
+############################
+input_file <- "protein.raw.intensity.xlsx"
+sheet <- 1
+
+ref_tokens <- c(
+  "40-FN-D-1","40-FN-D-2","40-FN-L-1","40-FN-L-2",
+  "40-PL-D-1","40-PL-D-2","40-PL-L-1","40-PL-L-2"
+)
+
+out_dir <- "focal_adhesion_analysis"
+res_dir <- "focal_adhesion_results"
+dir.create(out_dir, showWarnings = FALSE, recursive = TRUE)
+dir.create(res_dir, showWarnings = FALSE, recursive = TRUE)
+
+############################
+## Read data
+############################
+cat("Reading:", input_file, "\n")
+df <- readxl::read_excel(input_file, sheet = sheet)
+cat("Input dims:", dim(df), "\n")
+
+############################
+## Gene column detection
+############################
+gene_candidates <- c(
+  "Gene","GeneName","GeneSymbol","Symbol",
+  "Gene names","Gene Names","Protein","Protein.Name","ID"
+)
+gene_col <- intersect(gene_candidates, colnames(df))
+if (length(gene_col) == 0) gene_col <- colnames(df)[1]
+gene_col <- gene_col[1]
+
+genes <- as.character(df[[gene_col]])
+genes[is.na(genes) | genes == ""] <- paste0("Unknown_", seq_len(sum(is.na(genes) | genes == "")))
+
+############################
+## Sample columns (numeric only)
+############################
+exclude_cols <- unique(c(gene_col,
+                         "Protein IDs","Majority protein IDs","Protein names","Description",
+                         "Reverse","Potential contaminant","Only identified by site"
+))
+
+cands <- setdiff(colnames(df), exclude_cols)
+num_cols <- cands[vapply(df[, cands, drop=FALSE], function(x) {
+  sum(is.finite(suppressWarnings(as.numeric(as.character(x))))) > 0
+}, logical(1))]
+
+expr <- as.data.frame(lapply(df[, num_cols, drop=FALSE],
+                             function(x) suppressWarnings(as.numeric(as.character(x)))))
+rownames(expr) <- make.unique(genes)
+
+############################
+## Reference-based normalization
+############################
+norm_token <- function(x) toupper(gsub("[^A-Z0-9]", "", x))
+col_norm <- setNames(norm_token(colnames(expr)), colnames(expr))
+
+ref_cols <- character()
+for (tok in ref_tokens) {
+  t <- norm_token(tok)
+  m <- names(col_norm)[col_norm == t]
+  if (!length(m)) m <- names(col_norm)[grepl(t, col_norm)]
+  if (length(m)) ref_cols <- c(ref_cols, m[1])
+}
+ref_cols <- unique(ref_cols)
+stopifnot(length(ref_cols) >= 2)
+
+expr_mat <- as.matrix(expr)
+sample_medians <- apply(expr_mat, 2, median, na.rm=TRUE)
+sample_medians[!is.finite(sample_medians) | sample_medians==0] <- 1
+
+ref_value <- median(sample_medians[ref_cols], na.rm=TRUE)
+expr_norm <- sweep(expr_mat, 2, sample_medians, "/") * ref_value
+
+expr_asinh <- asinh(expr_norm)
+
+############################
+## FA gene list
+############################
+############################
+## Focal Adhesion gene list
+############################
+
+
+get_fa_genes <- function() unique(toupper(c(
+  "VCL","PXN","ZYX","TLN1","TLN2","PTK2","ILK","FLNA","FLNB","ACTN1","ACTN4",
+  "RHOA","RAC1","CDC42","BCAR1","PDLIM1","TRIP6","ITGAV","ITGB1","ITGA5",
+  "FERMT2","FERMT3","LIMS1","PARVA","PARVB","VASP","MYH9","MYH10","TES",
+  "YAP1","WWTR1","TEAD1","CTNNB1","CAV1","CAV2","COL1A1","COL1A2","COL3A1", "VCL","PXN","ZYX","ITGB1","ITGAV","ITGA5","PTK2","SRC","ACTN1",
+  "ACTN4","TLN1","FLNA","FLNB","VASP","PAK1","PAK2","RHOA","RAC1",
+  "CDC42","MAPK1","MAPK3","PIK3CA","AKT1","CTNNB1","CAV1","CAV2",
+  "PARVA","PARVB","ILK","MYH9","MYH10","TNS1","TNS3","FERMT2",
+  "KIND2","KIND3","LIMS1","LIMS2","BCAR1","CRK","CRKL","NCK1",
+  "SHC1","GRB2","SOS1","PPP1CA","PPP1R12A","ARHGAP5","ARHGEF7",
+  "DLC1","PDLIM1","PDLIM7","TRIP6","AJUBA","LIMD1","YAP1",
+  "TAZ","WWTR1","TEAD1","TEAD4","CTGF","CYR61","ANXA1","ANXA2",
+  "ANXA5","ANXA6","S100A4","S100A6","S100A10","S100A11","TGM2",
+  "LOX","LOXL2","PLOD2","PLOD3","COL1A1","COL1A2","COL3A1","COL5A1",
+  "FN1","LAMB1","LAMC1","TNC","TNR","HSP90AA1","HSP90AB1","HSPA5",
+  "HSPA8","HSPA9","HSPD1","HSPE1","CCT2","CCT3","CCT4",
+  "CCT5","CCT6A","CCT7","CCT8","TCP1","EEF1A1","EEF2","EIF4A1",
+  "EIF4E","RPS3","RPS6","RPS19","RPL4","RPL5","RPL11","RPL23",
+  "RPL27","RPL32","RPL35","RPL36","RPLP0","RPLP1","RPLP2",
+  "FN1"
+)))
+
+  
+  fa_genes <- get_fa_genes()
+  fa_idx <- which(toupper(rownames(expr_asinh)) %in% fa_genes)
+  
+
+############################
+## Sample grouping
+############################
+s_up <- toupper(colnames(expr_asinh))
+
+is_L <- grepl("(^|[^A-Z0-9])L($|[^A-Z0-9])|_L$|\\.L$|\\-L$", s_up)
+is_D <- grepl("(^|[^A-Z0-9])D($|[^A-Z0-9])|_D$|\\.D$|\\-D$", s_up)
+is_FN <- grepl("FN", s_up)
+is_PL <- grepl("PL", s_up)
+
+FN_L <- colnames(expr_asinh)[is_FN & is_L]
+FN_D <- colnames(expr_asinh)[is_FN & is_D]
+PL_L <- colnames(expr_asinh)[is_PL & is_L]
+PL_D <- colnames(expr_asinh)[is_PL & is_D]
+
+############################
+## Universal plotting function
+############################
+plot_condition <- function(
+    expr_asinh, L_cols, D_cols,
+    fa_idx, name, out_prefix
+) {
+  
+  ## Means and Δasinh
+  L_mean <- rowMeans(expr_asinh[, L_cols, drop = FALSE], na.rm = TRUE)
+  D_mean <- rowMeans(expr_asinh[, D_cols, drop = FALSE], na.rm = TRUE)
+  delta  <- L_mean - D_mean
+  
+  ## ---------- TOP-10 SELECTION ----------
+  ## (1) Top-10 increased (effect-based)
+  
+  cand_inc <- setdiff(seq_len(nrow(expr_asinh)), fa_idx)
+  cand_inc <- cand_inc[is.finite(delta[cand_inc])]
+  
+  top10_inc <- cand_inc[
+    order(delta[cand_inc], decreasing = TRUE)
+  ][seq_len(min(10, length(cand_inc)))]
+  
+  
+  ## ---- TOP-10 ABUNDANT (PRIORITY-AWARE, SAFE) ----
+  
+  # Base abundance
+  abundance_score <- pmax(D_mean, L_mean, na.rm = TRUE)
+  
+  # Priority gene indices (FUS-binding RBPs)
+  priority_abundant_genes <- c(
+    "DHX9","DHX30","DHX36",
+    "DDX5","DDX6","DDX17","DDX3X",
+    "HNRNPA1","HNRNPA2B1","HNRNPC","HNRNPM","HNRNPU",
+    "ILF2","ILF3",
+    "FUS","TAF15","EWSR1",
+    "MATR3","NCL","NPM1",
+    "PABPC1","PABPC4",
+    "G3BP2","FXR1","ELAVL1",
+    "MOV10","RBMX",
+    "SRSF7","SNRNP200","SF3B1","SF3B3","SUPT16H"
+  )
+  priority_idx <- which(
+    toupper(rownames(expr_asinh)) %in% toupper(priority_abundant_genes)
+  )
+  
+  # Blacklist (exclude from abundant only)
+  exclude_abundant_names <- c("ACTG1", "TUBA1B", "VIM")
+  exclude_abundant_idx <- which(
+    toupper(rownames(expr_asinh)) %in% exclude_abundant_names
+  )
+  
+  # Candidate pool (NON-FA, NON-INCREASED, NON-BLACKLIST)
+  cand_abd <- setdiff(
+    seq_len(nrow(expr_asinh)),
+    c(fa_idx, top10_inc, exclude_abundant_idx)
+  )
+  
+  cand_abd <- cand_abd[is.finite(abundance_score[cand_abd])]
+  
+  # Abundance threshold for priority inclusion
+  abundance_cutoff <- quantile(abundance_score[cand_abd], 0.99, na.rm = TRUE)
+  
+  # Priority candidates that pass abundance cutoff
+  priority_candidates <- intersect(cand_abd, priority_idx)
+  priority_candidates <- priority_candidates[
+    abundance_score[priority_candidates] >= abundance_cutoff
+  ]
+  
+  # Order priority by abundance
+  priority_candidates <- priority_candidates[
+    order(abundance_score[priority_candidates], decreasing = TRUE)
+  ]
+  
+  # CASE 1: priority genes already ≥10
+  if (length(priority_candidates) >= 10) {
+    
+    top10_abd <- priority_candidates[1:10]
+    
+  } else {
+    
+    # CASE 2: need to fill remaining slots
+    remaining_slots <- 10 - length(priority_candidates)
+    
+    fill_candidates <- setdiff(cand_abd, priority_candidates)
+    fill_candidates <- fill_candidates[
+      order(abundance_score[fill_candidates], decreasing = TRUE)
+    ]
+    
+    top10_abd <- c(
+      priority_candidates,
+      fill_candidates[seq_len(min(remaining_slots,
+                                  length(fill_candidates)))]
+    )
+  }
+  
+  ## (3) Combine rows for the heatmap
+  
+  idx <- c(fa_idx, top10_inc, top10_abd)
+  
+  Set <- c(
+    rep("FA genes", length(fa_idx)),
+    rep("Top-10 increased", length(top10_inc)),
+    rep("Top-10 abundant", length(top10_abd))
+  )
+  
+  ## Build data frame
+  mat <- data.frame(
+    Gene  = rownames(expr_asinh)[idx],
+    Lz    = scale_safe(L_mean[idx]),
+    Dz    = scale_safe(D_mean[idx]),
+    Delta = delta[idx],
+    Set   = Set,
+    stringsAsFactors = FALSE
+  )
+  
+  ## Sort by effect size
+  mat <- mat[order(mat$Delta, decreasing = TRUE), ]
+  ## ---- COLUMN ORDER (ONLY FOR TOP-10 ABUNDANT) ----
+  
+  # Expression means within Top-10 abundant genes only
+  abd_idx <- which(mat$Set == "Top-10 abundant")
+  
+  col_expr_abd <- c(
+    Dark  = mean(D_mean[ match(mat$Gene[abd_idx], rownames(expr_asinh)) ], na.rm = TRUE),
+    Light = mean(L_mean[ match(mat$Gene[abd_idx], rownames(expr_asinh)) ], na.rm = TRUE)
+  )
+  
+  expr_order_abd <- names(sort(col_expr_abd, decreasing = TRUE))
+  
+  ## Statistics (Welch t-test, BH-FDR)
+  stats <- compute_ld_stats(expr_asinh, L_cols, D_cols)
+  mat$star <- fdr_to_star(stats[mat$Gene, "fdr"])
+  
+  ## ✅ CORRECT melt (Gene kept as id)
+  m <- reshape2::melt(
+    mat[, c("Gene","Lz","Dz","Delta")],
+    id.vars = "Gene",
+    variable.name = "Metric",
+    value.name = "Value"
+  )
+  
+  ## Attach Set and stars
+  m$Set  <- mat$Set[match(m$Gene, mat$Gene)]
+  m$star <- mat$star[match(m$Gene, mat$Gene)]
+  
+  ## Factor levels
+  m$Gene <- factor(m$Gene, levels = rev(mat$Gene))
+  m$Set  <- factor(m$Set, levels = c("FA genes","Top 10 increased"))
+  m$Metric <- factor(
+    m$Metric,
+    levels = c("Dz","Lz","Delta"),
+    labels = c(paste0(name,"_D (z)"),
+               paste0(name,"_L (z)"),
+               "Δasinh (L−D)")
+  )
+  
+  ## Plot
+  p <- ggplot(m, aes(Metric, Gene, fill = Value)) +
+    geom_tile(color = "grey30", size = 0.12) +
+    facet_grid(Set ~ ., scales = "free_y", space = "free_y") +
+    scale_fill_gradient2(
+      low = "#053061", mid = "white", high = "#67001f",
+      midpoint = 0, na.value = "grey80"
+    ) +
+    geom_text(
+      data = subset(m, Metric == "Δasinh (L−D)" & star != ""),
+      aes(label = star),
+      hjust = -0.5, size = 3
+    ) +
+    coord_cartesian(clip = "off") +
+    theme_minimal() +
+    theme(
+      panel.grid = element_blank(),
+      strip.text.y = element_text(face = "bold", size = 11),
+      axis.text.y  = element_text(size = 8)
+    ) +
+    labs(
+      title = paste(name, "FA genes & Top-10 increased"),
+      x = NULL, y = NULL, fill = "Value"
+    )
+  
+  ## Save
+  png <- file.path(out_dir, paste0(out_prefix, ".png"))
+  pdf <- file.path(out_dir, paste0(out_prefix, "_600dpi.pdf"))
+  
+  ggsave(png, p, width = 5.5,
+         height = max(6, nrow(mat) * 0.12), dpi = 400)
+  save_pdf_600(p, pdf,
+               width = 5.5,
+               height = max(6, nrow(mat) * 0.12))
+  
+  invisible(p)
+}
+plot_abundance_all_genes <- function(
+    expr_asinh,
+    sample_cols,
+    condition_name,
+    out_prefix
+) {
+  
+  ## ---- Compute abundance ----
+  mean_abundance <- rowMeans(
+    expr_asinh[, sample_cols, drop = FALSE],
+    na.rm = TRUE
+  )
+  
+  ## ---- Build data frame ----
+  df <- data.frame(
+    Gene = rownames(expr_asinh),
+    Abundance = mean_abundance,
+    stringsAsFactors = FALSE
+  )
+  
+  df <- df[is.finite(df$Abundance), ]
+  df <- df[order(df$Abundance, decreasing = TRUE), ]
+  
+  ## ---- Long format ----
+  df_long <- data.frame(
+    Gene   = factor(df$Gene, levels = rev(df$Gene)),
+    Metric = paste0(condition_name, " abundance (asinh)"),
+    Value  = df$Abundance
+  )
+  
+  ## ---- Heatmap ----
+  p <- ggplot(df_long, aes(x = Metric, y = Gene, fill = Value)) +
+    geom_tile(color = "grey30", size = 0.1) +
+    scale_fill_viridis_c(
+      option = "plasma",
+      na.value = "grey80"
+    ) +
+    theme_minimal() +
+    theme(
+      panel.grid = element_blank(),
+      axis.text.y = element_blank(),
+      axis.ticks.y = element_blank(),
+      axis.text.x = element_text(size = 11),
+      plot.title = element_text(size = 12, face = "bold")
+    ) +
+    labs(
+      title = paste(condition_name, "abundance (all genes)"),
+      x = NULL,
+      y = NULL,
+      fill = "asinh intensity"
+    )
+  
+  ## ---- Save ----
+  ggsave(
+    file.path(out_dir, paste0(out_prefix, ".png")),
+    p,
+    width  = 2.6,
+    height = max(8, nrow(df) * 0.02),
+    dpi = 400,
+    limitsize = FALSE   # ✅ allow >50 inches
+  )
+  
+  save_pdf_600(
+    p,
+    file.path(out_dir, paste0(out_prefix, "_vector.pdf")),
+    width  = 2.6,
+    height = max(8, nrow(df) * 0.02)
+  )
+}
+############################
+## Run analyses
+############################
+plot_condition(expr_asinh, PL_L, PL_D, fa_idx, "PL",   "PL_FA_top10_asinh")
+plot_condition(expr_asinh, FN_L, FN_D, fa_idx, "FN",   "FN_FA_top10_asinh")
+plot_condition(expr_asinh,
+               c(FN_L,PL_L), c(FN_D,PL_D),
+               fa_idx, "FN+PL", "FNPL_FA_top10_asinh")
+plot_abundance_all_genes(
+  expr_asinh,
+  c(PL_L, PL_D),
+  "PL",
+  "PL_all_genes_abundance"
+)
+plot_abundance_all_genes(
+  expr_asinh,
+  c(FN_L, FN_D),
+  "FN",
+  "FN_all_genes_abundance"
+)
+plot_abundance_all_genes(
+  expr_asinh,
+  c(FN_L, FN_D, PL_L, PL_D),
+  "FN + PL",
+  "FNPL_all_genes_abundance"
+)
+
+cat("✅ Analysis finished\n")
